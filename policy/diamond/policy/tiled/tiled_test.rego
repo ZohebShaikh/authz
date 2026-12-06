@@ -45,13 +45,13 @@ callers := {
 	"oscar as writer": {"fedid": "oscar", "beamline": "i22", "aud": ["tiled-writer", "account"]},
 }
 
-# The tags of each node, and who may write to it.
+# The tags of each node, who may write to it, and who may only add to it.
 nodes := {
 	"i22": {"tags": ["i22"], "writers": {"writer", "bob", "carol"}},
 	"i22/public": {"tags": ["public"], "writers": {"bob", "carol"}},
 	"i22/public/a/b": {"tags": ["public"], "writers": {"bob", "carol"}},
 	"b07/public": {"tags": ["public"], "writers": {"carol"}},
-	"i22/cm1-1": {"tags": ["1-1"], "writers": {"writer"}},
+	"i22/cm1-1": {"tags": ["1-1"], "writers": {"writer"}, "adders": {"alice", "bob", "carol", "dave"}},
 	"i22/cm1-1/raw": {"tags": ["1-1"], "writers": {"writer"}},
 	"i22/cm1-1/raw/scan/primary": {"tags": ["1-1"], "writers": {"writer"}},
 	"i22/cm1-1/processed": {"tags": ["1-1,p"], "writers": {"alice", "bob", "carol", "dave"}},
@@ -82,9 +82,18 @@ test_writers if {
 			scopes := tiled.scopes with input as {"path": split(path, "/")}
 				with data.diamond.policy.token.claims as claims
 				with data.diamond.data as diamond_data
-			scopes == {true: all_scopes, false: read_scopes}[name in node.writers]
+			scopes == expected_scopes(name, node)
 		}
 	}
+}
+
+expected_scopes(name, node) := all_scopes if name in node.writers
+
+expected_scopes(name, node) := read_scopes | {"write:metadata", "create:node"} if name in node.adders
+
+expected_scopes(name, node) := read_scopes if {
+	not name in node.writers
+	not name in object.get(node, "adders", set())
 }
 
 # Each list below holds the rule's answer, or is empty if it's undefined.
@@ -102,13 +111,11 @@ test_modified_tags if {
 
 test_created_tags if {
 	every path, node in nodes {
-		# The service account also makes the processed folder itself.
-		creators := node.writers | {"writer" | path == "i22/cm1-1/processed"}
 		every name, claims in callers {
 			answers := [tags | tags := tiled.user_session with input as {"path": split(path, "/")}
 				with data.diamond.policy.token.claims as claims
 				with data.diamond.data as diamond_data]
-			answers == [node.tags | name in creators]
+			answers == [node.tags | name in node.writers]
 		}
 	}
 }

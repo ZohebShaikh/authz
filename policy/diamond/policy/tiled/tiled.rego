@@ -8,6 +8,8 @@
 #   i22/cm12345-1/processed/<uuid>    12345-1,p    users on the visit
 #
 # "service account" is the tiled-writer account blueapi uses on that beamline.
+# It makes the visit and raw folders; the processed folder is made by the first
+# workflow to need it, as a user on the visit.
 #
 # Tags only decide what a caller sees: tiled keeps the nodes carrying a tag in
 # `user_sessions`. Who may write is decided on `input.path`, the node's keys
@@ -41,6 +43,14 @@ default scopes := {"read:metadata", "read:data"}
 
 scopes := read_scopes | write_scopes if _writable
 
+# Tiled wants both of these on a folder to add to it. Node Access Tags only lets
+# these users add processed, and Modify Node Access Tags keeps them from changing
+# the visit folder itself.
+scopes := read_scopes | {"write:metadata", "create:node"} if {
+	count(input.path) == 2
+	_on_visit
+}
+
 # METADATA
 # title: Node Access Tags
 # description: |
@@ -50,13 +60,13 @@ scopes := read_scopes | write_scopes if _writable
 #     - `input.token`, a JWT
 #     - `input.path`, the new node's keys from the root
 # entrypoint: true
-user_session := _node_tags if _creatable
+user_session := _node_tags if _writable
 
 # METADATA
 # title: Modify Node Access Tags
 # description: |
 #   The access tags the existing node at `input.path` must carry, or undefined
-#   if the caller may not change it. Tags follow from the path, so a caller
+#   if the caller may not change it or its metadata. Tags follow from the path, so a caller
 #   can't choose them, for example to make their processed data public.
 #   Requires:
 #     - `input.token`, a JWT
@@ -194,15 +204,7 @@ _writable if {
 
 _writable if {
 	input.path[2] == "processed"
-	session.access_session(token.claims.fedid, _visit[0], _visit[1])
+	_on_visit
 }
 
-_creatable if _writable
-
-# The service account makes the processed folder, but doesn't write in it.
-_creatable if {
-	count(input.path) == 3
-	input.path[2] == "processed"
-	_visit
-	_is_beamline_writer
-}
+_on_visit if session.access_session(token.claims.fedid, _visit[0], _visit[1])
