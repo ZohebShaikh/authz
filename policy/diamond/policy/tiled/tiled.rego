@@ -1,244 +1,208 @@
+# Access to the tiled tree, which is laid out as:
+#
+#   path                              tag          written by
+#   i22                               i22          service account, beamline and super admins
+#   i22/public/...                    public       beamline and super admins
+#   i22/cm12345-1                     12345-1      service account
+#   i22/cm12345-1/raw/<scan>          12345-1      service account
+#   i22/cm12345-1/processed/<uuid>    12345-1,p    users on the visit
+#
+# "service account" is the tiled-writer account blueapi uses on that beamline.
+#
+# Tags only decide what a caller sees: tiled keeps the nodes carrying a tag in
+# `user_sessions`. Who may write is decided on `input.path`, the node's keys
+# from the root, because a tag doesn't say enough: i22/public and b07/public
+# are both tagged "public". Visit tags have no proposal code ("cm") since
+# data.diamond.data only has the proposal number.
 package diamond.policy.tiled
 
 import data.diamond.policy.admin
 import data.diamond.policy.beamline as beamline_policy
-import data.diamond.policy.proposal
 import data.diamond.policy.session
 import data.diamond.policy.token
 import rego.v1
 
+read_scopes := {"read:metadata", "read:data"}
+
+write_scopes := {"write:metadata", "write:data", "create:node", "register"}
+
 # METADATA
 # title: Tiled Scopes
 # description: |
-#   Says what the caller is allowed to do in tiled.
-#   Anyone who gets this far may read metadata and data.
-#   Clients whose token carries the "tiled-writer" audience may also write,
-#   create nodes and register data.
+#   What the caller may do to the node at `input.path`. Creating a node needs
+#   these on its parent, as well as Node Access Tags for the node itself.
+#   Reading is always in scope, since User Tags already hides what the caller
+#   may not see.
 #   Requires:
 #     - `input.token`, a JWT
+#     - `input.path`, the node's keys from the root; read only without it
 # entrypoint: true
-default scopes := {
-	"read:metadata",
-	"read:data",
-}
+default scopes := {"read:metadata", "read:data"}
 
-scopes := {
-	"read:metadata",
-	"read:data",
-	"write:metadata",
-	"write:data",
-	"create:node",
-	"register",
-} if {
-	"tiled-writer" in token.claims.aud
-}
-
-# METADATA
-# title: Bare Proposal Number
-# description: |
-#   Turns a proposal label into the plain number it is stored under,
-#   so "cm1234" becomes 1234.
-bare_proposal(p) := to_number(trim_left(lower(p), "abcdefghijklmnopqrstuvwxyz"))
-
-# METADATA
-# title: Session Lookup
-# description: |
-#   Finds the session that `input.visit` refers to within proposal `p`.
-#   Undefined when the proposal has no such visit, which is how the rules
-#   below check that a session really exists.
-_session(p) := data.diamond.data.proposals[format_int(p, 10)].sessions[format_int(input.visit, 10)]
-
-# METADATA
-# title: Beamline Tag
-# description: |
-#   The access tag for a beamline, the top level of the beamline, proposal
-#   and session tree.
-beamline_tag(bl) := $"beamline:{bl}"
-
-# METADATA
-# title: Proposal Tag
-# description: |
-#   The access tag for a proposal. It names the beamline above it as well,
-#   so that one flat membership check can match a node at any level of the
-#   tree. `p` is always the bare proposal number.
-proposal_tag(bl, p) := $"beamline:{bl},proposal:{format_int(p, 10)}"
-
-# METADATA
-# title: Session Tag
-# description: |
-#   The access tag for a session, the leaf of the tree. Like the proposal
-#   tag it names every ancestor, and it identifies the session by proposal
-#   and visit, for example "beamline:i03,proposal:1,session:1-1".
-session_tag(bl, p, v) := sprintf("beamline:%s,proposal:%s,session:%s-%d", [bl, format_int(p, 10), format_int(p, 10), v])
-
-# METADATA
-# title: Visible Tag
-# description: |
-#   Lets a caller list a beamline or proposal node without being granted
-#   what is under it. tiled matches tags exactly, so this is a separate tag
-#   from the grant `t`: a session member gets the visible tags of the
-#   proposal and beamline above them, never their grant tags.
-visible_tag(t) := $"visible:{t}"
-
-# METADATA
-# title: Node Tags
-# description: |
-#   The tags stamped on a node at each level: its own tag, the grant tag of
-#   every ancestor, so one grant matches a whole subtree, and for the two
-#   container levels, a visible tag so callers granted something below can
-#   still list it. The node's own tag is first; dls.py reads it back from
-#   `tags[0]`.
-beamline_node_tags(bl) := [beamline_tag(bl), visible_tag(beamline_tag(bl))]
-
-proposal_node_tags(bl, p) := [proposal_tag(bl, p), beamline_tag(bl), visible_tag(proposal_tag(bl, p))]
-
-session_node_tags(bl, p, v) := [session_tag(bl, p, v), proposal_tag(bl, p), beamline_tag(bl)]
-
-# METADATA
-# title: Proposal Beamlines
-# description: |
-#   The beamlines hosting at least one session of the bare proposal number `p`.
-proposal_beamlines(p) := {data.diamond.data.sessions[format_int(s, 10)].beamline |
-	some s in data.diamond.data.proposals[format_int(p, 10)].sessions
-}
+scopes := read_scopes | write_scopes if _writable
 
 # METADATA
 # title: Node Access Tags
 # description: |
-#   The access tags to stamp on the node the caller is creating (see Node
-#   Tags), or nothing at all if they are not allowed to create it.
-#   tiled's create-node flow (see `init_node` in dls.py) tells the policy
-#   nothing about the path or the parent, so the only clue to which level is
-#   being created is which fields arrive alongside the beamline:
-#     - beamline alone, a beamline node
-#     - beamline and proposal, a proposal node
-#     - beamline, proposal and visit, a session node
-#   The three levels are kept apart by checking that the deeper fields are
-#   absent. The first rule below is the session level for a named user, who
-#   must have write access to the beamline, proposal and visit they name, and
-#   the rules after it cover the other two levels and the service accounts.
+#   The access tags to stamp on the node the caller is creating at
+#   `input.path`, or undefined if they may not create it.
 #   Requires:
 #     - `input.token`, a JWT
-#     - `input.beamline`, the beamline the node belongs to
-#     - `input.proposal`, a proposal label such as "cm1234", for the lower
-#       two levels
-#     - `input.visit`, a visit number, for a session node
+#     - `input.path`, the new node's keys from the root
 # entrypoint: true
-user_session := session_node_tags(input.beamline, p, input.visit) if {
-	input.visit
-	p := bare_proposal(input.proposal)
-	session.access_session(token.claims.fedid, p, input.visit)
-	input.beamline == session.beamline_for(p, input.visit)
-	_session(p)
-}
-
-# Session level, for a service account tied to the beamline.
-user_session := session_node_tags(input.beamline, p, input.visit) if {
-	input.visit
-	not token.claims.fedid
-	input.beamline == token.claims.beamline
-	p := bare_proposal(input.proposal)
-	input.beamline == session.beamline_for(p, input.visit)
-	_session(p) in data.diamond.data.beamlines[input.beamline].sessions
-}
-
-# Proposal level: the caller has access to the proposal, and the proposal
-# actually runs on the beamline they asked for.
-user_session := proposal_node_tags(input.beamline, p) if {
-	not input.visit
-	input.proposal
-	p := bare_proposal(input.proposal)
-	proposal.access_proposal(token.claims.fedid, p)
-	input.beamline in proposal_beamlines(p)
-}
-
-# Proposal level, for a service account tied to the beamline.
-user_session := proposal_node_tags(input.beamline, p) if {
-	not input.visit
-	input.proposal
-	not token.claims.fedid
-	input.beamline == token.claims.beamline
-	p := bare_proposal(input.proposal)
-	input.beamline in proposal_beamlines(p)
-}
-
-# Beamline level: the caller is authorized on the beamline itself.
-user_session := beamline_node_tags(input.beamline) if {
-	not input.visit
-	not input.proposal
-	input.beamline in beamline_policy.user_beamlines
-}
+user_session := _node_tags if _creatable
 
 # METADATA
-# title: Modify Session
+# title: Modify Node Access Tags
 # description: |
-#   Whether the caller may change an existing session. A named user needs
-#   access to that session; a service account needs the session to sit on
-#   the beamline named in its token.
+#   The access tags the existing node at `input.path` must carry, or undefined
+#   if the caller may not change it. Tags follow from the path, so a caller
+#   can't choose them, for example to make their processed data public.
 #   Requires:
 #     - `input.token`, a JWT
-#     - `input.session`, a session id
+#     - `input.path`, the node's keys from the root
 # entrypoint: true
-default modify_session := false
-
-modify_session if session.access_session(
-	token.claims.fedid,
-	data.diamond.data.sessions[input.session].proposal_number,
-	data.diamond.data.sessions[input.session].visit_number,
-)
-
-# Service accounts may modify any session on their own beamline.
-modify_session if {
-	not token.claims.fedid
-	session.beamline_for(
-		data.diamond.data.sessions[input.session].proposal_number,
-		data.diamond.data.sessions[input.session].visit_number,
-	) == token.claims.beamline
-}
-
-# Defaulted so `not _is_admin` holds for service accounts, whose token has no
-# fedid: `not admin.is_admin(token.claims.fedid)` would be undefined for them.
-default _is_admin := false
-
-_is_admin if admin.is_admin(token.claims.fedid)
+modify_session := _node_tags if _writable
 
 # METADATA
-# title: Accessible Node Tags
+# title: User Tags
 # description: |
-#   The tags the caller may see. tiled asks for these when listing the tree
-#   and keeps the nodes carrying any of them (an exact match on each tag).
-#   Access is returned at the level it is granted, not expanded into every
-#   session below it: nodes carry their ancestors' grant tags (see Node Tags),
-#   so a beamline grant is one tag however many sessions the beamline has.
-#     - beamline admins and service accounts: the beamline tag
-#     - proposal members: the proposal tag, plus the beamline's visible tag
-#     - session members: the session tag, plus the proposal's and beamline's
-#       visible tags
-#   Admins get "*", which stands in for every tag.
+#   The tags the caller may see among the children of a node on the beamline
+#   `input.path[0]`, or of the root if the path is empty. "*" is every tag:
+#   for super admins, and for beamline admins and service accounts inside
+#   their own beamline, so they need no tag per visit.
+#   Everyone may see "public" and the beamline folders that lead to it.
 #   Requires:
 #     - `input.token`, a JWT
+#     - `input.path`, only its first key is used
 # entrypoint: true
-user_sessions contains "*" if _is_admin
+user_sessions contains "*" if _sees_everything
 
-user_sessions contains beamline_tag(bl) if {
-	not _is_admin
-	some bl in beamline_policy.user_beamlines
+user_sessions contains "public" if {
+	token.claims
+	not _sees_everything
+}
+
+user_sessions contains beamline if {
+	token.claims
+	not _sees_everything
+	some beamline, _ in data.diamond.data.beamlines
 }
 
 user_sessions contains tag if {
-	not _is_admin
-	some p in session.subject.proposals
-	some bl in proposal_beamlines(p)
-	some tag in [proposal_tag(bl, p), visible_tag(beamline_tag(bl))]
-}
-
-user_sessions contains tag if {
-	not _is_admin
-	some id in session.subject.sessions
+	not _sees_everything
+	some id in _subject_sessions
 	s := data.diamond.data.sessions[format_int(id, 10)]
-	some tag in [
-		session_tag(s.beamline, s.proposal_number, s.visit_number),
-		visible_tag(proposal_tag(s.beamline, s.proposal_number)),
-		visible_tag(beamline_tag(s.beamline)),
-	]
+	visit := visit_tag(s.proposal_number, s.visit_number)
+	some tag in [visit, processed_tag(visit)]
+}
+
+visit_tag(proposal, visit) := $"{proposal}-{visit}"
+
+processed_tag(visit) := $"{visit},p"
+
+default _sees_everything := false
+
+_sees_everything if admin.is_admin(token.claims.fedid)
+
+_sees_everything if input.path[0] in beamline_policy.user_beamlines
+
+_subject_sessions contains id if some id in session.subject.sessions
+
+_subject_sessions contains id if {
+	some proposal in session.subject.proposals
+	some id in data.diamond.data.proposals[format_int(proposal, 10)].sessions
+}
+
+# The [proposal number, visit number] of the visit input.path is in. Undefined
+# unless the visit exists and is on the path's beamline.
+_visit := [proposal, visit] if {
+	[[_, p, v]] := regex.find_all_string_submatch_n(`^[a-z]{2}([1-9]\d*)-(\d+)$`, input.path[1], -1)
+	proposal := to_number(p)
+	visit := to_number(v)
+	session.beamline_for(proposal, visit) == input.path[0]
+}
+
+_node_tags := [input.path[0]] if {
+	count(input.path) == 1
+	data.diamond.data.beamlines[input.path[0]]
+}
+
+_node_tags := ["public"] if input.path[1] == "public"
+
+_node_tags := [visit_tag(_visit[0], _visit[1])] if count(input.path) == 2
+
+_node_tags := [visit_tag(_visit[0], _visit[1])] if input.path[2] == "raw"
+
+_node_tags := [processed_tag(visit_tag(_visit[0], _visit[1]))] if input.path[2] == "processed"
+
+# A token that also names a user is judged as that user, never as the account.
+_is_tiled_writer if {
+	"tiled-writer" in token.claims.aud
+	not token.claims.fedid
+}
+
+_is_beamline_writer if {
+	_is_tiled_writer
+	input.path[0] == token.claims.beamline
+}
+
+_is_beamline_admin if admin.is_admin(token.claims.fedid)
+
+_is_beamline_admin if input.path[0] in admin.beamline_admin_for_subject[token.claims.fedid]
+
+# The root: only to create beamline folders in.
+_writable if {
+	input.path == []
+	_is_tiled_writer
+}
+
+_writable if {
+	input.path == []
+	admin.is_admin(token.claims.fedid)
+}
+
+_writable if {
+	count(input.path) == 1
+	_node_tags
+	_is_beamline_writer
+}
+
+_writable if {
+	count(input.path) == 1
+	_node_tags
+	_is_beamline_admin
+}
+
+_writable if {
+	input.path[1] == "public"
+	data.diamond.data.beamlines[input.path[0]]
+	_is_beamline_admin
+}
+
+_writable if {
+	count(input.path) == 2
+	_visit
+	_is_beamline_writer
+}
+
+_writable if {
+	input.path[2] == "raw"
+	_visit
+	_is_beamline_writer
+}
+
+_writable if {
+	input.path[2] == "processed"
+	session.access_session(token.claims.fedid, _visit[0], _visit[1])
+}
+
+_creatable if _writable
+
+# The service account makes the processed folder, but doesn't write in it.
+_creatable if {
+	count(input.path) == 3
+	input.path[2] == "processed"
+	_visit
+	_is_beamline_writer
 }

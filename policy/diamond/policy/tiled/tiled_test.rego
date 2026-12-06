@@ -3,329 +3,179 @@ package diamond.policy.tiled_test
 import data.diamond.policy.tiled
 import rego.v1
 
-test_read_scopes if {
-	tiled.scopes == {
-		"read:metadata",
-		"read:data",
-	} with data.diamond.policy.token.claims as {}
-}
+read_scopes := {"read:metadata", "read:data"}
 
-test_tiled_writer_given_write_scopes if {
-	tiled.scopes == {
-		"read:metadata",
-		"read:data",
-		"write:metadata",
-		"write:data",
-		"create:node",
-		"register",
-	} with data.diamond.policy.token.claims as {"aud": ["tiled-writer"]}
-}
+all_scopes := read_scopes | {"write:metadata", "write:data", "create:node", "register"}
 
 diamond_data := {
 	"subjects": {
-		"alice": {
-			"permissions": [],
-			"proposals": [1],
-			"sessions": [],
-		},
-		"bob": {
-			"permissions": ["b07_admin"],
-			"proposals": [],
-			"sessions": [11],
-		},
-		"carol": {
-			"permissions": ["super_admin"],
-			"proposals": [],
-			"sessions": [],
-		},
-		"desmond": {
-			"permissions": [],
-			"proposals": [2],
-			"sessions": [13],
-		},
-		"edna": {
-			"permissions": [],
-			"proposals": [2],
-			"sessions": [13, 14],
-		},
-		"oscar": {
-			"permissions": [],
-			"proposals": [],
-			"sessions": [],
-		},
+		"alice": {"permissions": [], "proposals": [], "sessions": [11]},
+		"bob": {"permissions": ["i22_admin"], "proposals": [], "sessions": []},
+		"carol": {"permissions": ["super_admin"], "proposals": [], "sessions": []},
+		"dave": {"permissions": [], "proposals": [1], "sessions": []},
+		"oscar": {"permissions": [], "proposals": [], "sessions": []},
 	},
 	"sessions": {
-		"11": {
-			"beamline": "i03",
-			"proposal_number": 1,
-			"visit_number": 1,
-		},
-		"12": {
-			"beamline": "b07",
-			"proposal_number": 1,
-			"visit_number": 2,
-		},
-		"13": {
-			"beamline": "b07",
-			"proposal_number": 2,
-			"visit_number": 1,
-		},
-		"14": {
-			"beamline": "b07",
-			"proposal_number": 2,
-			"visit_number": 2,
-		},
+		"11": {"beamline": "i22", "proposal_number": 1, "visit_number": 1},
+		"12": {"beamline": "i22", "proposal_number": 1, "visit_number": 2},
+		"21": {"beamline": "i22", "proposal_number": 2, "visit_number": 1},
+		"31": {"beamline": "b07", "proposal_number": 3, "visit_number": 1},
 	},
 	"proposals": {
-		"1": {"sessions": {
-			"1": 11,
-			"2": 12,
-		}},
-		"2": {"sessions": {
-			"1": 13,
-			"2": 14,
-		}},
+		"1": {"sessions": {"1": 11, "2": 12}},
+		"2": {"sessions": {"1": 21}},
+		"3": {"sessions": {"1": 31}},
 	},
-	"beamlines": {"i03": {"sessions": [11]}, "b07": {"sessions": [12, 13, 14]}},
-	"admin": {"b07_admin": ["b07"]},
+	"beamlines": {"i22": {"sessions": [11, 12, 21]}, "b07": {"sessions": [31]}},
+	"admin": {"i22_admin": ["i22"]},
 }
 
-test_user_session_tags if {
-	tiled.user_sessions == set() with data.diamond.data as diamond_data
-		with data.diamond.policy.token.claims as {"fedid": "oscar"}
+user(fedid) := {"fedid": fedid, "aud": ["account"]}
 
-	# proposal member: proposal 1 runs on i03 and b07
-	tiled.user_sessions == {
-		"beamline:i03,proposal:1",
-		"visible:beamline:i03",
-		"beamline:b07,proposal:1",
-		"visible:beamline:b07",
-	} with data.diamond.data as diamond_data
-		with data.diamond.policy.token.claims as {"fedid": "alice"}
-
-	# b07 admin, and member of session 11 on i03: the beamline is one tag
-	tiled.user_sessions == {
-		"beamline:b07",
-		"beamline:i03,proposal:1,session:1-1",
-		"visible:beamline:i03,proposal:1",
-		"visible:beamline:i03",
-	} with data.diamond.data as diamond_data
-		with data.diamond.policy.token.claims as {"fedid": "bob"}
-
-	tiled.user_sessions == {"*"} with data.diamond.data as diamond_data
-		with data.diamond.policy.token.claims as {"fedid": "carol"}
-
-	tiled.user_sessions == {
-		"beamline:b07,proposal:2",
-		"visible:beamline:b07",
-		"beamline:b07,proposal:2,session:2-1",
-		"visible:beamline:b07,proposal:2",
-	} with data.diamond.data as diamond_data
-		with data.diamond.policy.token.claims as {"fedid": "desmond"}
-
-	tiled.user_sessions == {
-		"beamline:b07,proposal:2",
-		"visible:beamline:b07",
-		"beamline:b07,proposal:2,session:2-1",
-		"beamline:b07,proposal:2,session:2-2",
-		"visible:beamline:b07,proposal:2",
-	} with data.diamond.data as diamond_data
-		with data.diamond.policy.token.claims as {"fedid": "edna"}
+callers := {
+	"alice": user("alice"), # on visit cm1-1
+	"bob": user("bob"), # i22 admin
+	"carol": user("carol"), # super admin
+	"dave": user("dave"), # on proposal cm1
+	"oscar": user("oscar"), # on nothing
+	"writer": {"beamline": "i22", "aud": ["tiled-writer", "account"]},
+	# has the beamline claim, but isn't a tiled writer
+	"other service": {"beamline": "i22", "aud": ["account"]},
+	# a user's token is never treated as the service account
+	"oscar as writer": {"fedid": "oscar", "beamline": "i22", "aud": ["tiled-writer", "account"]},
 }
 
-# tiled shows a node when any of its tags is in user_sessions. A session
-# member must see the beamline and proposal above them and their own session,
-# but not a sibling session or the beamline's other proposals.
-shown(node_tags, allowed) if {
-	some t in node_tags
-	t in allowed
+# The tags of each node, and who may write to it.
+nodes := {
+	"i22": {"tags": ["i22"], "writers": {"writer", "bob", "carol"}},
+	"i22/public": {"tags": ["public"], "writers": {"bob", "carol"}},
+	"i22/public/a/b": {"tags": ["public"], "writers": {"bob", "carol"}},
+	"b07/public": {"tags": ["public"], "writers": {"carol"}},
+	"i22/cm1-1": {"tags": ["1-1"], "writers": {"writer"}},
+	"i22/cm1-1/raw": {"tags": ["1-1"], "writers": {"writer"}},
+	"i22/cm1-1/raw/scan/primary": {"tags": ["1-1"], "writers": {"writer"}},
+	"i22/cm1-1/processed": {"tags": ["1-1,p"], "writers": {"alice", "bob", "carol", "dave"}},
+	"i22/cm1-1/processed/a/b": {"tags": ["1-1,p"], "writers": {"alice", "bob", "carol", "dave"}},
+	"i22/cm1-2/processed/a": {"tags": ["1-2,p"], "writers": {"bob", "carol", "dave"}},
+	"b07/cm3-1/raw": {"tags": ["3-1"], "writers": set()},
+	"b07/cm3-1/processed": {"tags": ["3-1,p"], "writers": {"carol"}},
 }
 
-test_node_visibility_session_member if {
-	# bob is a member of session 11 (i03, proposal 1, visit 1)
-	allowed := tiled.user_sessions with data.diamond.data as diamond_data
-		with data.diamond.policy.token.claims as {"fedid": "bob"}
-	shown(tiled.beamline_node_tags("i03"), allowed)
-	shown(tiled.proposal_node_tags("i03", 1), allowed)
-	shown(tiled.session_node_tags("i03", 1, 1), allowed)
-	not shown(tiled.session_node_tags("i03", 1, 2), allowed)
-	not shown(tiled.proposal_node_tags("i03", 2), allowed)
+# Places outside the layout, which nobody may write to or create.
+misplaced := {
+	"i99", # no such beamline
+	"i99/public",
+	"b07/cm1-1", # the visit is on i22
+	"b07/cm1-1/processed",
+	"i22/cm1", # the proposal level of the old layout
+	"i22/cm1/cm1-1",
+	"i22/cm9-1/raw", # no such visit
+	"i22/1-1/raw",
+	"i22/cm01-1/raw",
+	"i22/cm1-1/other",
+	"i22/cm1-1/scan",
 }
 
-test_node_visibility_beamline_grant if {
-	allowed := tiled.user_sessions with data.diamond.data as diamond_data
-		with data.diamond.policy.token.claims as {"beamline": "b07"}
-	shown(tiled.beamline_node_tags("b07"), allowed)
-	shown(tiled.proposal_node_tags("b07", 2), allowed)
-	shown(tiled.session_node_tags("b07", 2, 2), allowed)
-	not shown(tiled.beamline_node_tags("i03"), allowed)
-	not shown(tiled.session_node_tags("i03", 1, 1), allowed)
+test_writers if {
+	every path, node in nodes {
+		every name, claims in callers {
+			scopes := tiled.scopes with input as {"path": split(path, "/")}
+				with data.diamond.policy.token.claims as claims
+				with data.diamond.data as diamond_data
+			scopes == {true: all_scopes, false: read_scopes}[name in node.writers]
+		}
+	}
 }
 
-test_user_session_allow if {
-	tiled.user_session == [
-		"beamline:i03,proposal:1,session:1-1",
-		"beamline:i03,proposal:1",
-		"beamline:i03",
-	] with data.diamond.data as diamond_data
-		with input as {"beamline": "i03", "proposal": "cm1", "visit": 1}
-		with data.diamond.policy.token.claims as {"fedid": "carol"}
+# Each list below holds the rule's answer, or is empty if it's undefined.
+
+test_modified_tags if {
+	every path, node in nodes {
+		every name, claims in callers {
+			answers := [tags | tags := tiled.modify_session with input as {"path": split(path, "/")}
+				with data.diamond.policy.token.claims as claims
+				with data.diamond.data as diamond_data]
+			answers == [node.tags | name in node.writers]
+		}
+	}
 }
 
-test_user_session_not_allowed if {
-	not tiled.user_session with data.diamond.data as diamond_data
-		with input as {"beamline": "i03", "proposal": "cm1", "visit": 1}
-		with data.diamond.policy.token.claims as {"fedid": "oscar"}
+test_created_tags if {
+	every path, node in nodes {
+		# The service account also makes the processed folder itself.
+		creators := node.writers | {"writer" | path == "i22/cm1-1/processed"}
+		every name, claims in callers {
+			answers := [tags | tags := tiled.user_session with input as {"path": split(path, "/")}
+				with data.diamond.policy.token.claims as claims
+				with data.diamond.data as diamond_data]
+			answers == [node.tags | name in creators]
+		}
+	}
 }
 
-test_not_modify_session if {
-	not tiled.modify_session with data.diamond.data as diamond_data
-		with input as {"session": "13"}
-		with data.diamond.policy.token.claims as {"fedid": "alice"}
+test_misplaced_nodes_refused if {
+	every path in misplaced {
+		every claims in callers {
+			tiled.scopes == read_scopes with input as {"path": split(path, "/")}
+				with data.diamond.policy.token.claims as claims
+				with data.diamond.data as diamond_data
+			not tiled.user_session with input as {"path": split(path, "/")}
+				with data.diamond.policy.token.claims as claims
+				with data.diamond.data as diamond_data
+			not tiled.modify_session with input as {"path": split(path, "/")}
+				with data.diamond.policy.token.claims as claims
+				with data.diamond.data as diamond_data
+		}
+	}
 }
 
-test_modify_session if {
-	tiled.modify_session with data.diamond.data as diamond_data
-		with input as {"session": "11"}
-		with data.diamond.policy.token.claims as {"fedid": "alice"}
+test_root_writers if {
+	every name, claims in callers {
+		scopes := tiled.scopes with input as {"path": []}
+			with data.diamond.policy.token.claims as claims
+			with data.diamond.data as diamond_data
+		scopes == {true: all_scopes, false: read_scopes}[name in {"carol", "writer"}]
+	}
 }
 
-# Service account tests
-
-test_user_session_allow_service_account_on_beamline if {
-	tiled.user_session == [
-		"beamline:i03,proposal:1,session:1-1",
-		"beamline:i03,proposal:1",
-		"beamline:i03",
-	] with data.diamond.data as diamond_data
-		with input as {"beamline": "i03", "proposal": "cm1", "visit": 1}
-		with data.diamond.policy.token.claims as {"beamline": "i03"}
+test_read_only_without_path if {
+	every claims in callers {
+		tiled.scopes == read_scopes with input as {}
+			with data.diamond.policy.token.claims as claims
+			with data.diamond.data as diamond_data
+	}
 }
 
-test_user_session_not_allow_service_account_wrong_beamline if {
-	not tiled.user_session with data.diamond.data as diamond_data
-		with input as {"beamline": "i03", "proposal": "cm1", "visit": 2}
-		with data.diamond.policy.token.claims as {"beamline": "b07"}
+# The tags each caller sees at the root and inside each beamline.
+everyone := {"public", "i22", "b07"}
+
+visit_member := everyone | {"1-1", "1-1,p"}
+
+proposal_member := visit_member | {"1-2", "1-2,p"}
+
+seen := {
+	"alice": {"": visit_member, "i22": visit_member, "b07": visit_member},
+	"bob": {"": everyone, "i22": {"*"}, "b07": everyone},
+	"carol": {"": {"*"}, "i22": {"*"}, "b07": {"*"}},
+	"dave": {"": proposal_member, "i22": proposal_member, "b07": proposal_member},
+	"oscar": {"": everyone, "i22": everyone, "b07": everyone},
+	"oscar as writer": {"": everyone, "i22": everyone, "b07": everyone},
+	"writer": {"": everyone, "i22": {"*"}, "b07": everyone},
 }
 
-test_user_session_not_allow_service_account_on_none_existent_beamline_beamline if {
-	not tiled.user_session with data.diamond.data as diamond_data
-		with input as {"beamline": "i03", "proposal": "cm1", "visit": 2}
-		with data.diamond.policy.token.claims as {"beamline": "b007"}
+test_seen_tags if {
+	every name, places in seen {
+		every beamline, tags in places {
+			tiled.user_sessions == tags with input as {"path": [beamline | beamline != ""]}
+				with data.diamond.policy.token.claims as callers[name]
+				with data.diamond.data as diamond_data
+		}
+	}
 }
 
-# A token carrying both fedid and beamline claims should still be judged as
-# a named user (fedid's real permissions), not fall into the service-account
-# branch just because the beamline claim happens to match the input.
-test_user_session_not_allow_named_user_with_beamline_claim_and_no_access if {
-	not tiled.user_session with data.diamond.data as diamond_data
-		with input as {"beamline": "b07", "proposal": "cm2", "visit": 1}
-		with data.diamond.policy.token.claims as {"fedid": "alice", "beamline": "b07"}
-}
-
-# Same token (fedid and a beamline claim): no service-account access at any
-# level, only what alice is granted herself.
-test_named_user_with_beamline_claim_gets_only_own_access if {
-	claims := {"fedid": "alice", "beamline": "b07"}
-	allowed := tiled.user_sessions with data.diamond.data as diamond_data
-		with data.diamond.policy.token.claims as claims
-	allowed == tiled.user_sessions with data.diamond.data as diamond_data
-		with data.diamond.policy.token.claims as {"fedid": "alice"}
-	not "beamline:b07" in allowed
-	not shown(tiled.proposal_node_tags("b07", 2), allowed)
-	not shown(tiled.session_node_tags("b07", 2, 1), allowed)
-	not tiled.user_session with data.diamond.data as diamond_data
-		with input as {"beamline": "b07"}
-		with data.diamond.policy.token.claims as claims
-	not tiled.user_session with data.diamond.data as diamond_data
-		with input as {"beamline": "b07", "proposal": "cm2"}
-		with data.diamond.policy.token.claims as claims
-	not tiled.modify_session with data.diamond.data as diamond_data
-		with input as {"session": "13"}
-		with data.diamond.policy.token.claims as claims
-}
-
-test_modify_session_on_beamline if {
-	tiled.modify_session with data.diamond.data as diamond_data
-		with input as {"session": "11"}
-		with data.diamond.policy.token.claims as {"beamline": "i03"}
-}
-
-test_modify_session_on_wrong_beamline if {
-	not tiled.modify_session with data.diamond.data as diamond_data
-		with input as {"session": "11"}
-		with data.diamond.policy.token.claims as {"beamline": "b07"}
-}
-
-test_modify_session_on_none_existent_beamline if {
-	not tiled.modify_session with data.diamond.data as diamond_data
-		with input as {"session": "11"}
-		with data.diamond.policy.token.claims as {"beamline": "b007"}
-}
-
-test_user_session_tags_service_account if {
-	tiled.user_sessions == {"beamline:i03"} with data.diamond.data as diamond_data
-		with data.diamond.policy.token.claims as {"beamline": "i03"}
-	tiled.user_sessions == {"beamline:b07"} with data.diamond.data as diamond_data
-		with data.diamond.policy.token.claims as {"beamline": "b07"}
-	tiled.user_sessions == set() with data.diamond.data as diamond_data
-		with data.diamond.policy.token.claims as {"beamline": "b007"}
-}
-
-# Level 1 & 2 node creation
-
-test_user_session_beamline_level_allow if {
-	tiled.user_session == [
-		"beamline:b07",
-		"visible:beamline:b07",
-	] with data.diamond.data as diamond_data
-		with input as {"beamline": "b07"}
-		with data.diamond.policy.token.claims as {"fedid": "bob"}
-}
-
-test_user_session_beamline_level_denied if {
-	not tiled.user_session with data.diamond.data as diamond_data
-		with input as {"beamline": "b07"}
-		with data.diamond.policy.token.claims as {"fedid": "alice"}
-}
-
-test_user_session_beamline_level_allow_service_account if {
-	tiled.user_session == [
-		"beamline:i03",
-		"visible:beamline:i03",
-	] with data.diamond.data as diamond_data
-		with input as {"beamline": "i03"}
-		with data.diamond.policy.token.claims as {"beamline": "i03"}
-}
-
-test_user_session_proposal_level_allow if {
-	tiled.user_session == [
-		"beamline:i03,proposal:1",
-		"beamline:i03",
-		"visible:beamline:i03,proposal:1",
-	] with data.diamond.data as diamond_data
-		with input as {"beamline": "i03", "proposal": "cm1"}
-		with data.diamond.policy.token.claims as {"fedid": "alice"}
-}
-
-test_user_session_proposal_level_denied_wrong_beamline if {
-	not tiled.user_session with data.diamond.data as diamond_data
-		with input as {"beamline": "i04", "proposal": "cm1"}
-		with data.diamond.policy.token.claims as {"fedid": "alice"}
-}
-
-test_user_session_proposal_level_denied_no_access if {
-	not tiled.user_session with data.diamond.data as diamond_data
-		with input as {"beamline": "i03", "proposal": "cm1"}
-		with data.diamond.policy.token.claims as {"fedid": "oscar"}
-}
-
-test_user_session_proposal_level_allow_service_account if {
-	tiled.user_session == [
-		"beamline:b07,proposal:2",
-		"beamline:b07",
-		"visible:beamline:b07,proposal:2",
-	] with data.diamond.data as diamond_data
-		with input as {"beamline": "b07", "proposal": "cm2"}
-		with data.diamond.policy.token.claims as {"beamline": "b07"}
+# token.claims is undefined for a token that fails verification
+test_unverified_token_sees_nothing if {
+	tiled.user_sessions == set() with input as {"path": ["i22"], "token": "x.y.z", "audience": "account"}
+		with data.diamond.policy.token.verified as [false, {}, {}]
+		with data.diamond.data as diamond_data
 }
